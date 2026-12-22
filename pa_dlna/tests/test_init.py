@@ -133,6 +133,21 @@ class Argv(BaseTestCase):
                                 argv=['--ip-addresses', '192.168.0.1'])
         self.assertEqual(options['ip_addresses'], ['192.168.0.1'])
 
+    def test_experimental_auto_delay_argument(self):
+        options, _ = parse_args(self.__doc__,
+                                argv=['--experimental-auto-delay', 'uuid:sync'])
+        self.assertEqual(options['experimental_auto_delay'], 'uuid:sync')
+        with self.assertRaises(SystemExit):
+            parse_args(self.__doc__,
+                       argv=['--experimental-auto-delay', 'not-a-udn'])
+
+    def test_disable_automatic_delay(self):
+        options, _ = parse_args(self.__doc__, argv=['--no-auto-delay'])
+        self.assertTrue(options['no_auto_delay'])
+        with self.assertRaises(SystemExit):
+            parse_args(self.__doc__, argv=['--no-auto-delay',
+                                           '--experimental-auto-delay', 'uuid:sync'])
+
     def test_invalid_ip_addresses(self):
         with self.assertRaises(SystemExit) as cm:
             options, _ = parse_args(self.__doc__,

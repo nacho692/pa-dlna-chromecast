@@ -2,6 +2,7 @@
 
 import os
 import asyncio
+import contextlib
 import signal
 import urllib.parse
 import logging
@@ -9,7 +10,9 @@ from http import HTTPStatus
 
 from .upnp.util import (AsyncioTasks, log_unhandled_exception, log_exception,
                         HTTPRequestHandler)
-from .encoders import FFMpegEncoder, L16Encoder
+from .encoders import (FFMpegEncoder, L16Encoder, Mp3Encoder, FFMpegMp3Encoder,
+                       FFMpegAacEncoder)
+from .auto_delay import AutoDelay, FramedAudioTimeline
 
 logger = logging.getLogger('http')
 
@@ -35,13 +38,17 @@ async def kill_process(process):
     except ProcessLookupError as e:
         logger.debug(f"Ignoring exception: '{e!r}'")
 
-async def write_http_ok(writer, renderer):
+def http_ok_header(renderer):
     query = ['HTTP/1.1 200 OK',
              'Content-type: ' + renderer.mime_type,
              'Connection: close',
              'Transfer-Encoding: chunked',
              '', '']
-    writer.write('\r\n'.join(query).encode('latin-1'))
+    return '\r\n'.join(query).encode('latin-1')
+
+
+async def write_http_ok(writer, renderer):
+    writer.write(http_ok_header(renderer))
     await writer.drain()
 
 
@@ -70,6 +77,7 @@ class Track:
         self.writer = writer
         self.task = None
         self.closing = False
+        self.audio_timeline = None
 
     @log_unhandled_exception(logger)
     async def shutdown(self):
@@ -138,6 +146,8 @@ class Track:
                 data = e.partial
                 partial_data = True
             if data:
+                if self.audio_timeline is not None:
+                    self.audio_timeline.feed(data)
                 self.writer.write(f'{len(data):x}\r\n'.encode())
                 self.writer.write(data)
                 self.writer.write('\r\n'.encode())
@@ -150,8 +160,23 @@ class Track:
     async def run(self, reader):
         assert self.task is not None
         renderer = self.session.renderer
+        auto_task = None
         try:
             await write_http_ok(self.writer, renderer)
+            if getattr(renderer.nullsink, 'auto_delay_enabled', False):
+                if isinstance(renderer.encoder, (Mp3Encoder, FFMpegMp3Encoder)):
+                    self.audio_timeline = FramedAudioTimeline('mp3')
+                elif isinstance(renderer.encoder, FFMpegAacEncoder):
+                    self.audio_timeline = FramedAudioTimeline('aac')
+                if isinstance(renderer.encoder, L16Encoder) or self.audio_timeline:
+                    auto = AutoDelay(self, len(http_ok_header(renderer)),
+                                     HTTP_CHUNK_SIZE)
+                    auto_task = asyncio.create_task(auto.run())
+                else:
+                    logger.info('%s: automatic delay unavailable for this '
+                                'encoder; using fallback delay', renderer.name)
+                    await AutoDelay(self, len(http_ok_header(renderer)),
+                                    HTTP_CHUNK_SIZE).fallback()
             logger.debug(f'{self.task_name}: track is started')
             await self.write_track(reader)
             await self.shutdown()
@@ -165,6 +190,11 @@ class Track:
         except Exception:
             await self.session.close_session(shutdown_coro=True)
             raise
+        finally:
+            if auto_task is not None:
+                auto_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await auto_task
 
 class StreamProcesses:
     """Processes connected through pipes to an HTTP socket.

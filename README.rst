@@ -147,8 +147,20 @@ microphone and an audible test signal, with confirmation before recording and
 before saving. Stop applications using the sink and set a safe receiver
 volume first. The measurement includes microphone and sound travel latency.
 Both methods save the same per-device setting without changing encoder
-selection. Restart pa-dlna to apply it; ``0`` disables the reported delay.
+selection. Restart pa-dlna to apply it; ``0`` disables the reported delay and
+automatic measurement for that device. Use ``--clear-delay uuid:example``
+to remove the saved override and re-enable automatic measurement.
 See the configuration documentation for requirements and limitations.
+
+Automatic delay is attempted by default on compatible devices using L16, MP3
+or AAC ADTS streams. It starts with the saved device delay, if any, and
+reassesses approximately every second using a ten-second rolling window.
+Changes are smoothed and applied only when at least 50 ms; about a minute of
+unavailable measurements restores the fallback. The saved value is never
+overwritten. The estimate is not a direct measurement
+of audible latency and may be inaccurate. Use ``--no-auto-delay`` to disable
+automatic measurement. PipeWire, Linux TCP_INFO and a compatible UPnP playback
+clock are required; see the configuration documentation for limitations.
 
 .. _pa-dlna: https://gitlab.com/xdegaye/pa-dlna
 .. _asyncio: https://docs.python.org/3/library/asyncio.html

@@ -13,6 +13,7 @@ from libpulse.libpulse import (LibPulse, PA_SUBSCRIPTION_MASK_SINK_INPUT,
                                LibPulseError, LibPulseOperationError,
                                PA_INVALID_INDEX)
 from .upnp.util import NL_INDENT, log_unhandled_exception
+from .auto_delay import supports_receiver, supports_tcp_info
 
 logger = logging.getLogger('pulse')
 
@@ -304,6 +305,12 @@ class NullSink:
         self.process = process
         self.process_task = None
         self.closing = False
+        self.automatic_delay_msec = None
+        self.automatic_latency_uncertain = False
+        self.fallback_delay_msec = 0
+        self.auto_delay_enabled = False
+        self.auto_delay_failure_seconds = None
+        self.auto_delay_require_full_window = False
 
 class SinkInputEvent:
     def __init__(self, sink_input, event):
@@ -331,6 +338,7 @@ class Pulse:
         self.pa_dlna_clients_count = None
         self.sink_input_events = {}
         self.mpris = MPRISMetadataProvider()
+        self.pipewire = False
 
     async def enrich_sink_input_metadata(self, sink_input):
         if not self.mpris.enabled:
@@ -396,12 +404,44 @@ class Pulse:
         config = getattr(self.av_control_point, 'config', None)
         encoder = config.udns.get(upnp_device.UDN) if config else None
         latency = getattr(encoder, 'reported_latency_msec', 0)
+        saved = {}
         if config:
-            latency = getattr(config, 'reported_delays', {}).get(
-                upnp_device.UDN, latency)
-        if latency:
-            return await self.register_pipewire(renderer, module_name, latency)
-
+            saved = getattr(config, 'reported_delays', {})
+            latency = saved.get(upnp_device.UDN, latency)
+        selected = getattr(self.av_control_point, 'experimental_auto_delay', None)
+        requested = (not getattr(self.av_control_point, 'no_auto_delay', False)
+                     and (selected is None or selected == upnp_device.UDN)
+                     and saved.get(upnp_device.UDN) != 0)
+        tools = all(shutil.which(tool) for tool in
+                    ('pw-loopback', 'pw-dump', 'pactl'))
+        receiver_supported = supports_receiver(upnp_device)
+        auto_delay = (requested and self.pipewire and tools and
+                      bool(shutil.which('pw-cli')) and supports_tcp_info() and
+                      receiver_supported)
+        if requested and not receiver_supported:
+            logger.info('%s: receiver has no supported playback clock; '
+                        'using fallback delay', renderer.name)
+        elif requested and not auto_delay:
+            logger.info('%s: automatic delay unavailable on this system',
+                        renderer.name)
+        if latency or auto_delay:
+            if self.pipewire and tools:
+                try:
+                    nullsink = await self.register_pipewire(
+                        renderer, module_name, latency)
+                except (RuntimeError, ValueError) as exc:
+                    logger.error('%s: cannot create synchronization sink: %s',
+                                 renderer.name, exc)
+                    nullsink = None
+                if nullsink is not None:
+                    nullsink.fallback_delay_msec = latency
+                    nullsink.auto_delay_enabled = auto_delay
+                    if auto_delay:
+                        logger.info('%s: automatic delay enabled; '
+                                    'fallback is %d ms', renderer.name, latency)
+                    return nullsink
+            logger.warning('%s: synchronization sink unavailable; '
+                           'continuing without reported delay', renderer.name)
         module_index = await self.lib_pulse.pa_context_load_module(
                 'module-null-sink',
                 f'sink_name="{module_name}" '
@@ -506,8 +546,9 @@ class Pulse:
         latency_ns = latency * 1000000
         # PipeWire may round JSON property numbers to single precision.
         rounded_ns = int(struct.unpack('=f', struct.pack('=f', latency_ns))[0])
-        if not any(item.get('ns') in (latency_ns, rounded_ns) for item in
-                   params.get('ProcessLatency', [])):
+        values = params.get('ProcessLatency', [])
+        if not (latency_ns == 0 and not values) and not any(
+                item.get('ns') in (latency_ns, rounded_ns) for item in values):
             return False
         client_id = matching[0]['info']['props'].get('client.id')
         source_serials = {
@@ -537,6 +578,74 @@ class Pulse:
         return any(source.get('name') == source_name and
                    source.get('index') in source_serials
                    for source in json.loads(output))
+
+    async def set_reported_latency(self, nullsink, latency):
+        async def run_command(*args):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *args, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+            except OSError as exc:
+                raise RuntimeError(f'Cannot run {args[0]}: {exc}') from exc
+            try:
+                output, error = await asyncio.wait_for(proc.communicate(), 5)
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                if isinstance(exc, asyncio.TimeoutError):
+                    raise RuntimeError(f'{args[0]} timed out') from exc
+                raise
+            if proc.returncode:
+                raise RuntimeError(f'{args[0]} failed: '
+                                   f'{error.decode(errors="replace").strip()}')
+            return output
+
+        async def find_node():
+            try:
+                nodes = json.loads(await run_command('pw-dump'))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise RuntimeError('Invalid PipeWire node information') from exc
+            if not isinstance(nodes, list):
+                raise RuntimeError('Invalid PipeWire node information')
+            return next((node for node in nodes
+                         if node.get('type') == 'PipeWire:Interface:Node' and
+                         node.get('info', {}).get('props', {}).get('object.serial')
+                         == nullsink.sink.index), None)
+
+        node = await find_node()
+        if node is None or nullsink.process.returncode is not None:
+            raise RuntimeError('PipeWire synchronization sink is unavailable')
+        current = node.get('info', {}).get('params', {}).get('ProcessLatency', [])
+        if current and (len(current) != 1 or current[0].get('rate', 0) != 0 or
+                        current[0].get('quantum', 0) != 0 or
+                        not isinstance(current[0].get('ns'), int)):
+            raise RuntimeError('Cannot preserve the current PipeWire latency')
+        previous = current[0]['ns'] if current else 0
+
+        async def set_and_verify(expected):
+            await run_command('pw-cli', 'set-param', str(node['id']),
+                              'ProcessLatency', json.dumps({'ns': expected}))
+            updated = await find_node()
+            if updated is None:
+                raise RuntimeError('PipeWire synchronization sink disappeared')
+            values = updated.get('info', {}).get('params', {}).get(
+                'ProcessLatency', [])
+            rounded = int(struct.unpack('=f', struct.pack('=f', expected))[0])
+            if not (expected == 0 and not values) and not any(
+                    item.get('ns') in (expected, rounded) for item in values):
+                raise RuntimeError('PipeWire did not apply the reported latency')
+
+        try:
+            await set_and_verify(latency * 1000000)
+        except RuntimeError as exc:
+            try:
+                await set_and_verify(previous)
+            except RuntimeError as restore_exc:
+                raise RuntimeError(
+                    f'{exc}; could not verify restoration of previous latency: '
+                    f'{restore_exc}; current latency is unknown') from exc
+            raise RuntimeError(f'{exc}; previous latency restored') from exc
 
     async def watch_pipewire(self, renderer, nullsink):
         process = nullsink.process
@@ -791,6 +900,8 @@ class Pulse:
                     return
 
                 await self.lib_pulse.log_server_info()
+                server = await self.lib_pulse.pa_context_get_server_info()
+                self.pipewire = 'pipewire' in server.server_name.casefold()
 
                 # Start the iteration on sink-input events.
                 await self.lib_pulse.pa_context_subscribe(

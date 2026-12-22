@@ -204,6 +204,9 @@ class LibPulse():
     async def log_server_info(self):
         return
 
+    async def pa_context_get_server_info(self):
+        return type('ServerInfo', (), {'server_name': 'PulseAudio'})()
+
     def get_events_iterator(self):
         return EventIterator(self)
 

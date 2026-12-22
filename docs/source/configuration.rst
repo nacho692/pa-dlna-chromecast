@@ -193,6 +193,52 @@ used in the :ref:`streaming` section):
     setting. A saved device delay takes precedence over
     ``reported_latency_msec``, including when the saved delay is ``0``.
 
+Automatic delay
+---------------
+
+Automatic measurement is enabled by default for compatible devices. It needs
+Linux TCP_INFO, PipeWire with ``pw-loopback``, ``pw-dump``, ``pw-cli`` and
+``pactl``, and a UPnP ``GetPositionInfo`` service returning a usable
+whole-second position and matching track URI. L16 PCM, MP3 (including VBR),
+and AAC-LC ADTS streams are supported. Other codecs and unsupported devices
+use the saved device delay, or the encoder-specific delay if none is saved.
+The configured encoder selection is not changed.
+
+The fallback delay is applied at startup; without a saved or configured delay
+it is 0 ms. An early provisional estimate may be applied, then refined over
+ten seconds. A rolling ten-second window is reassessed approximately every
+second during playback. Later estimates use exponential smoothing (30% new
+estimate), and reported latency changes only when the rounded smoothed value
+differs from the currently applied value by at least 50 ms. The first full
+estimate is not smoothed against an earlier estimate. A playback-clock reset
+requires a fresh window.
+
+A transient failure keeps the previous estimate; if no valid measurement or
+update is available for 60 seconds of active playback, the fallback is restored
+and checks continue. Failure time is retained across streams but does not
+include idle time, and is cleared by a successful measurement. Failed receiver
+queries are retried about once per second; failed latency updates are retried
+at most every five seconds. The saved calibration is never modified.
+If the audio system cannot report the fallback delay, streaming continues with
+the normal sink and a warning.
+
+Use ``--no-auto-delay`` to disable automatic measurement. A saved delay of
+``0`` also disables automatic measurement for that device. To remove a saved
+delay (including zero) and re-enable automatic measurement for that device::
+
+    pa-dlna --clear-delay uuid:example
+
+Restart pa-dlna for the change to take effect. An encoder-specific delay, if
+configured, then becomes the fallback. The legacy
+``--experimental-auto-delay uuid:example`` option limits measurement to that
+device; unlike the earlier trial it now uses the saved fallback.
+
+The estimate assumes that the receiver clock corresponds to the PCM stream.
+It does not directly measure sound at the speakers or all local buffering,
+and may be inaccurate. Live latency updates depend on the application honoring
+PipeWire latency changes. This option is experimental and may cause worse
+audio/video synchronization than acoustic calibration.
+
 Device delay commands
 ---------------------
 
@@ -206,7 +252,8 @@ delay manually, including for a currently offline device::
 
     pa-dlna --set-delay uuid:example 2300
 
-An integer value of ``0`` disables the reported delay for that device. The
+An integer value of ``0`` disables the reported delay and automatic measurement
+for that device. The
 saved values are stored separately from encoder configuration, in
 ``$XDG_STATE_HOME/pa-dlna/reported-delays.json`` or, when ``XDG_STATE_HOME``
 is unset, ``~/.local/state/pa-dlna/reported-delays.json``. They do not select

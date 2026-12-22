@@ -23,7 +23,7 @@ except ImportError:
 
 from . import __version__, MIN_LIBPULSE_VERSION, SYSTEMD_LOG_LEVEL
 from .config import DefaultConfig, UserConfig
-from .delays import load_delays
+from .delays import load_delays, validate_udn
 from .device_cli import run_command
 from .pulseaudio import APPS_TITLE, APPS_HEADER
 
@@ -237,6 +237,14 @@ def parse_args(doc, pa_dlna=True, argv=sys.argv[1:]):
                             ' console (default: info)')
         parser.add_argument('--systemd', action='store_true',
                             help='run as a systemd service unit')
+        auto_options = parser.add_mutually_exclusive_group()
+        auto_options.add_argument('--no-auto-delay', action='store_true',
+                                  default=argparse.SUPPRESS,
+                                  help='disable automatic delay measurement')
+        auto_options.add_argument('--experimental-auto-delay', metavar='UDN',
+                                  type=validate_udn, default=argparse.SUPPRESS,
+                                  help='limit automatic delay to one device'
+                                  ' (legacy option)')
         commands = parser.add_mutually_exclusive_group()
         commands.add_argument('--list-devices', action='store_true',
                               default=argparse.SUPPRESS,
@@ -244,6 +252,9 @@ def parse_args(doc, pa_dlna=True, argv=sys.argv[1:]):
         commands.add_argument('--set-delay', nargs=2, metavar=('UDN', 'MSEC'),
                               default=argparse.SUPPRESS,
                               help='save a device delay in milliseconds')
+        commands.add_argument('--clear-delay', metavar='UDN',
+                              default=argparse.SUPPRESS,
+                              help='remove a saved device delay')
         commands.add_argument('--calibrate', metavar='UDN',
                               default=argparse.SUPPRESS,
                               help='measure and save a device delay with a microphone')
@@ -271,7 +282,10 @@ def parse_args(doc, pa_dlna=True, argv=sys.argv[1:]):
     dump_default = options.get('dump_default')
     dump_internal = options.get('dump_internal')
     command = (options.get('list_devices') or 'set_delay' in options or
-               'calibrate' in options)
+               'clear_delay' in options or 'calibrate' in options)
+    if ('experimental_auto_delay' in options or 'no_auto_delay' in options) and (
+            command or dump_default or dump_internal):
+        parser.error('Automatic delay options require the running server')
     if command and (dump_default or dump_internal):
         parser.error('Device commands cannot be combined with configuration dumps')
     if command:
@@ -337,7 +351,7 @@ def padlna_main(clazz, doc, argv=sys.argv):
     # Parse the arguments.
     options, logfile_hdler = parse_args(doc, pa_dlna, argv[1:])
     if (options.get('list_devices') or 'set_delay' in options or
-            'calibrate' in options):
+            'clear_delay' in options or 'calibrate' in options):
         sys.exit(run_command(options))
 
     systemd = options.get('systemd')

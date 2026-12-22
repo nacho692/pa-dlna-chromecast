@@ -55,6 +55,18 @@ class Delays(unittest.TestCase):
         clazz.assert_not_called()
         self.assertEqual(delays.load_delays(), {'uuid:first': 2300})
 
+    def test_cli_clears_only_the_requested_saved_delay(self):
+        delays.save_delay('uuid:first', 0)
+        delays.save_delay('uuid:second', 2300)
+        clazz = mock.MagicMock()
+        clazz.__name__ = 'AVControlPoint'
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as result:
+            padlna_main(clazz, 'test', argv=['pa-dlna', '--clear-delay',
+                                            'uuid:first'])
+        self.assertEqual(result.exception.code, 0)
+        clazz.assert_not_called()
+        self.assertEqual(delays.load_delays(), {'uuid:second': 2300})
+
     def test_server_loads_saved_device_delays_on_startup(self):
         delays.save_delay('uuid:first', 2300)
         clazz = mock.MagicMock()

@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 
-from .delays import save_delay, validate_delay, validate_udn
+from .delays import clear_delay, save_delay, validate_delay, validate_udn
 
 
 def list_devices():
@@ -45,6 +45,10 @@ def run_command(options):
             validate_delay(delay)
             save_delay(udn, delay)
             print(f'Saved {delay} ms for {udn}. Restart pa-dlna to apply it.')
+        elif 'clear_delay' in options:
+            udn = validate_udn(options['clear_delay'])
+            clear_delay(udn)
+            print(f'Cleared the saved delay for {udn}. Restart pa-dlna to apply it.')
         elif 'calibrate' in options:
             from .calibration import calibrate
             udn = validate_udn(options['calibrate'])

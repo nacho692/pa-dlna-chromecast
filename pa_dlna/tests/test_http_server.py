@@ -4,6 +4,8 @@ import re
 import asyncio
 import logging
 import tempfile
+import struct
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, mock
 
 # Load the tests in the order they are declared.
@@ -12,8 +14,9 @@ from . import load_ordered_tests as load_tests
 from . import requires_resources, find_in_logs, search_in_logs
 from .streams import (BLKSIZE, run_curl, new_renderer, play_track, Renderer,
                       ControlPoint)
-from ..encoders import FFMpegEncoder, L16Encoder
+from ..encoders import FFMpegEncoder, L16Encoder, Mp3Encoder, FFMpegAacEncoder
 from ..http_server import HTTPServer, StreamProcesses, Track, HTTPRequestHandler
+from ..auto_delay import AutoDelay, FramedAudioTimeline
 
 async def start_http_server(allow_from=True):
     renderer = await new_renderer('audio/mp3')
@@ -157,6 +160,76 @@ class Http_Server(IsolatedAsyncioTestCase):
             await processes.run_parec(renderer.encoder, ['parec'])
             await asyncio.sleep(0)
         self.assertIn('--device=sync-source', start.await_args.args)
+
+    async def test_automatic_delay_runs_only_for_supported_streams(self):
+        for enabled, encoder, expected in (
+                (True, L16Encoder(), True),
+                (True, Mp3Encoder(), True),
+                (True, object.__new__(FFMpegAacEncoder), True),
+                (False, L16Encoder(), False),
+                (True, object(), False)):
+            renderer = SimpleNamespace(
+                name='receiver', mime_type='audio/L16',
+                control_point=SimpleNamespace(),
+                nullsink=SimpleNamespace(auto_delay_enabled=enabled),
+                upnp_device=SimpleNamespace(UDN='uuid:target'), encoder=encoder)
+            session = SimpleNamespace(renderer=renderer)
+            writer = SimpleNamespace(write=mock.Mock(), drain=mock.AsyncMock())
+            track = Track(session, writer, 'test-track')
+            track.task = asyncio.current_task()
+            track.shutdown = mock.AsyncMock()
+
+            async def write_track(reader):
+                await asyncio.sleep(0)
+
+            track.write_track = write_track
+            auto = mock.MagicMock()
+            auto.run = mock.AsyncMock()
+            auto.fallback = mock.AsyncMock()
+            with self.subTest(enabled=enabled, encoder=type(encoder)), \
+                    mock.patch('pa_dlna.http_server.AutoDelay',
+                               return_value=auto) as create:
+                await track.run(None)
+            self.assertEqual(auto.run.await_count, int(expected))
+            self.assertEqual(auto.fallback.await_count, int(enabled and not expected))
+
+    async def test_unsupported_encoder_restores_previous_automatic_delay(self):
+        sink = SimpleNamespace(auto_delay_enabled=True, automatic_delay_msec=1200,
+                               automatic_latency_uncertain=False,
+                               fallback_delay_msec=2210)
+        pulse = SimpleNamespace(set_reported_latency=mock.AsyncMock())
+        renderer = SimpleNamespace(
+            name='receiver', mime_type='audio/ogg', encoder=object(),
+            nullsink=sink, control_point=SimpleNamespace(pulse=pulse))
+        writer = SimpleNamespace(write=mock.Mock(), drain=mock.AsyncMock())
+        track = Track(SimpleNamespace(renderer=renderer), writer, 'test-track')
+        track.task = asyncio.current_task()
+        track.shutdown = mock.AsyncMock()
+        track.write_track = mock.AsyncMock()
+        await track.run(None)
+        pulse.set_reported_latency.assert_awaited_once_with(sink, 2210)
+        self.assertIsNone(sink.automatic_delay_msec)
+
+    async def test_mp3_track_maps_acknowledged_wire_bytes_to_frame_time(self):
+        frame = bytes.fromhex('fffb9000')
+        length, duration = FramedAudioTimeline.mp3_frame(frame)
+        audio = (frame + bytes(length - len(frame))) * 7
+        renderer = SimpleNamespace(encoder=Mp3Encoder())
+        sock = mock.Mock()
+        info = bytearray(128)
+        struct.pack_into('=Q', info, 120, 1 + 113 + 2055)
+        sock.getsockopt.return_value = bytes(info)
+        writer = SimpleNamespace(write=mock.Mock(), drain=mock.AsyncMock(),
+                                 is_closing=mock.Mock(return_value=False),
+                                 get_extra_info=mock.Mock(return_value=sock))
+        track = Track(SimpleNamespace(renderer=renderer), writer, 'test-track')
+        track.audio_timeline = FramedAudioTimeline('mp3')
+        reader = asyncio.StreamReader()
+        reader.feed_data(audio)
+        reader.feed_eof()
+        await track.write_track(reader)
+        self.assertAlmostEqual(AutoDelay(track, 113, 2048).pcm_seconds(),
+                               (2048 // length) * duration)
 
     async def test_close_session(self):
         with self.assertLogs(level=logging.DEBUG) as m_logs:

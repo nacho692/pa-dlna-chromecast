@@ -49,12 +49,24 @@ def load_delays():
 def save_delay(udn, delay):
     validate_udn(udn)
     validate_delay(delay)
+    _update_delay(udn, delay)
+
+
+def clear_delay(udn):
+    validate_udn(udn)
+    _update_delay(udn, None)
+
+
+def _update_delay(udn, delay):
     path = state_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (path.parent / '.reported-delays.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         delays = load_delays()
-        delays[udn] = delay
+        if delay is None:
+            delays.pop(udn, None)
+        else:
+            delays[udn] = delay
         name = None
         try:
             with tempfile.NamedTemporaryFile(
