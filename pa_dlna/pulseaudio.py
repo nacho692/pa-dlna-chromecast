@@ -690,12 +690,15 @@ class Pulse:
         await self.lib_pulse.pa_context_unload_module(
                                                 nullsink.sink.owner_module)
 
-    async def get_sink_input(self, renderer):
+    async def get_sink_input(self, renderer, exclude_index=None):
         assert renderer.nullsink is not None
         sink_inputs = (await
                        self.lib_pulse.pa_context_get_sink_input_info_list())
         for sink_input in sink_inputs:
-            if sink_input.sink == renderer.nullsink.sink.index:
+            proplist = getattr(sink_input, 'proplist', None) or {}
+            if (sink_input.sink == renderer.nullsink.sink.index and
+                    sink_input.index != exclude_index and
+                    proplist.get('media.role') != 'event'):
                 return sink_input
         return None
 

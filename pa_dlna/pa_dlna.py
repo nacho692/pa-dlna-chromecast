@@ -430,16 +430,16 @@ class Renderer:
 
         # Run an AVTransport action if needed.
         try:
+            if action == 'Stop':
+                index = self.get_sink_input_index()
+                self.stream_sessions.stream_tasks.create_task(
+                                        self.maybe_stop(index, state),
+                                        name=f'maybe_stop {self.name}')
+                return
             if state not in ('STOPPED', 'NO_MEDIA_PRESENT'):
                 if isinstance(action, MetaData):
                     if self.encoder.track_metadata:
                         await self.set_nextavtransporturi(action, state)
-                    return
-                elif action == 'Stop':
-                    index = self.get_sink_input_index()
-                    self.stream_sessions.stream_tasks.create_task(
-                                            self.maybe_stop(index, state),
-                                            name=f'maybe_stop {self.name}')
                     return
             elif isinstance(action, MetaData):
                 await self.set_avtransporturi(action, state)
@@ -529,6 +529,16 @@ class Renderer:
                         cur_metadata != prev_metadata):
                     self.update_track_artwork(sink_input)
                     await self.handle_action(cur_metadata)
+                elif (prev_metadata is not None and cur_metadata == prev_metadata
+                      and sink_input.index != self.nullsink.sink_input.index
+                      and not self.stream_sessions.is_playing):
+                    state = await self.get_transport_state()
+                    if state in ('STOPPED', 'NO_MEDIA_PRESENT'):
+                        if not cur_metadata.title:
+                            cur_metadata = cur_metadata._replace(
+                                                    title=cur_metadata.publisher)
+                        self.update_track_artwork(sink_input)
+                        await self.handle_action(cur_metadata)
 
         finally:
             # If the Renderer instance is not temporarily disabled.
@@ -652,10 +662,32 @@ class Renderer:
         await asyncio.sleep(ISSUE_48_TIMER)
 
         cur_index = self.get_sink_input_index()
-        if cur_index is not None and cur_index != index:
+        if cur_index != index or self.nullsink is None:
             # A new track is being played.
             # Ignore the 'remove' event.
-            self.log_pulse_event('remove ignored', self.nullsink.sink_input)
+            if self.nullsink is not None:
+                self.log_pulse_event('remove ignored', self.nullsink.sink_input)
+            return
+
+        pulse = self.control_point.pulse
+        if pulse.lib_pulse is None:
+            return
+        remaining = await pulse.get_sink_input(self, exclude_index=index)
+        if self.nullsink is None or self.get_sink_input_index() != index:
+            return
+        if remaining is not None:
+            self.nullsink.sink_input = remaining
+            self.previous_idx = None
+            current_state = await self.get_transport_state()
+            if (self.nullsink is None or
+                    self.get_sink_input_index() != remaining.index):
+                return
+            if current_state in ('STOPPED', 'NO_MEDIA_PRESENT'):
+                metadata = self.sink_input_meta(remaining)
+                if not metadata.title:
+                    metadata = metadata._replace(title=metadata.publisher)
+                self.update_track_artwork(remaining)
+                await self.handle_action(metadata)
             return
 
         self.nullsink.sink_input = None
@@ -666,11 +698,12 @@ class Renderer:
         await self.stream_sessions.close_session()
 
         # Not really necessary.
-        log_action(self.name, 'Stop', state)
-        try:
-            await self.stop()
-        except UPnPSoapFaultError:
-            pass
+        if state not in ('STOPPED', 'NO_MEDIA_PRESENT'):
+            log_action(self.name, 'Stop', state)
+            try:
+                await self.stop()
+            except UPnPSoapFaultError:
+                pass
 
     def set_current_uri(self):
         self.current_uri = (f'http://{self.root_device.local_ipaddress}'
@@ -814,16 +847,16 @@ class CastRenderer(Renderer):
         if self.encoder.soap_minimum_interval != 0:
             await self.soap_spacer.wait()
 
+        if action == 'Stop':
+            index = self.get_sink_input_index()
+            self.stream_sessions.stream_tasks.create_task(
+                                    self.maybe_stop(index, state),
+                                    name=f'maybe_stop {self.name}')
+            return
         if state not in ('STOPPED', 'NO_MEDIA_PRESENT'):
             if isinstance(action, MetaData):
                 if self.encoder.track_metadata:
                     await self.set_nextavtransporturi(action, state)
-                return
-            elif action == 'Stop':
-                index = self.get_sink_input_index()
-                self.stream_sessions.stream_tasks.create_task(
-                                        self.maybe_stop(index, state),
-                                        name=f'maybe_stop {self.name}')
                 return
         elif isinstance(action, MetaData):
             await self.set_avtransporturi(action, state)

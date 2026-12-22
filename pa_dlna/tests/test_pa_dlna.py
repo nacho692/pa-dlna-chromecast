@@ -856,6 +856,95 @@ class PatchSoapActionTests(IsolatedAsyncioTestCase):
             re.compile(
                 "'remove ignored' .* index 1000")))
 
+    async def test_remove_keeps_stream_when_another_input_remains(self):
+        ctx = PulseEventContext(prev_sink_input_index=999)
+        ctx.renderer.nullsink.sink.index = 123
+        other = SinkInput(1)
+        other.sink = 123
+        other.client = mock.Mock(proplist={})
+        ctx.renderer.control_point.pulse.lib_pulse.sink_inputs.append(other)
+        with mock.patch.object(pa_dlna, 'ISSUE_48_TIMER', 0):
+            result, _ = await self.patch_soap_action(
+                'remove', ctx, timeout=0.1, transport_state='PLAYING')
+        self.assertIs(ctx.renderer.nullsink.sink_input, other)
+        self.assertEqual(result, [])
+
+    async def test_remove_restarts_stopped_receiver_for_remaining_input(self):
+        ctx = PulseEventContext(prev_sink_input_index=999)
+        ctx.renderer.nullsink.sink.index = 123
+        other = SinkInput(1)
+        other.sink = 123
+        other.client = mock.Mock(proplist={})
+        ctx.renderer.control_point.pulse.lib_pulse.sink_inputs.append(other)
+        with mock.patch.object(pa_dlna, 'ISSUE_48_TIMER', 0):
+            result, _ = await self.patch_soap_action(
+                'remove', ctx, timeout=0.1, transport_state='STOPPED',
+                soap_minimum_interval=0)
+        self.assertIs(ctx.renderer.nullsink.sink_input, other)
+        self.assertEqual([action for _, action, _ in result],
+                         ['SetAVTransportURI', 'Play'])
+
+    async def test_remove_ignores_notification_only_input(self):
+        ctx = PulseEventContext(prev_sink_input_index=999)
+        ctx.renderer.nullsink.sink.index = 123
+        notification = SinkInput(1, {'media.role': 'event'})
+        notification.sink = 123
+        ctx.renderer.control_point.pulse.lib_pulse.sink_inputs.append(notification)
+        with mock.patch.object(pa_dlna, 'ISSUE_48_TIMER', 0):
+            result, _ = await self.patch_soap_action(
+                'remove', ctx, timeout=0.1, transport_state='PLAYING')
+        self.assertIsNone(ctx.renderer.nullsink.sink_input)
+        self.assertEqual([action for _, action, _ in result], ['Stop'])
+
+    async def test_remove_does_not_stop_a_new_input_during_lookup(self):
+        ctx = PulseEventContext(prev_sink_input_index=999)
+        new_input = SinkInput(2)
+
+        async def lookup(renderer, exclude_index=None):
+            renderer.nullsink.sink_input = new_input
+            return None
+
+        with mock.patch.object(pa_dlna, 'ISSUE_48_TIMER', 0), \
+                mock.patch.object(ctx.renderer.control_point.pulse,
+                                  'get_sink_input', side_effect=lookup):
+            result, _ = await self.patch_soap_action(
+                'remove', ctx, timeout=0.1, transport_state='PLAYING')
+        self.assertIs(ctx.renderer.nullsink.sink_input, new_input)
+        self.assertEqual(result, [])
+
+    async def test_remove_does_not_restart_old_input_after_state_query(self):
+        ctx = PulseEventContext(prev_sink_input_index=999)
+        ctx.renderer.nullsink.sink.index = 123
+        other = SinkInput(1)
+        other.sink = 123
+        ctx.renderer.control_point.pulse.lib_pulse.sink_inputs.append(other)
+        new_input = SinkInput(2)
+        calls = 0
+
+        async def state():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                ctx.renderer.nullsink.sink_input = new_input
+            return 'STOPPED'
+
+        with mock.patch.object(pa_dlna, 'ISSUE_48_TIMER', 0), \
+                mock.patch.object(ctx.renderer, 'get_transport_state',
+                                  side_effect=state):
+            result, _ = await self.patch_soap_action(
+                'remove', ctx, timeout=0.1, transport_state='STOPPED',
+                soap_minimum_interval=0)
+        self.assertIs(ctx.renderer.nullsink.sink_input, new_input)
+        self.assertEqual(result, [])
+
+    async def test_remove_clears_stale_input_when_receiver_already_stopped(self):
+        ctx = PulseEventContext(prev_sink_input_index=999)
+        with mock.patch.object(pa_dlna, 'ISSUE_48_TIMER', 0):
+            result, _ = await self.patch_soap_action(
+                'remove', ctx, timeout=0.1, transport_state='STOPPED')
+        self.assertIsNone(ctx.renderer.nullsink.sink_input)
+        self.assertEqual(result, [])
+
     async def test_exit_metadata(self):
         ctx = PulseEventContext(prev_sink_input_index=0)
         self.assertEqual(ctx.sink, None)
@@ -1059,6 +1148,14 @@ class PatchSoapActionTests(IsolatedAsyncioTestCase):
                                                     transport_state='PLAYING')
 
         self.assertEqual(len(result), 0)
+
+    async def test_new_input_with_same_metadata_restarts_stopped_stream(self):
+        ctx = PulseEventContext(sink=Sink(), prev_sink_input_index=0,
+                                sink_input_index=1)
+        result, _ = await self.patch_soap_action('new', ctx,
+                                                 transport_state='STOPPED')
+        self.assertEqual([action for _, action, _ in result],
+                         ['SetAVTransportURI', 'Play'])
 
     async def test_new_session_max_delay(self):
         # Test that after Renderer.new_pulse_session is set to True, if the
