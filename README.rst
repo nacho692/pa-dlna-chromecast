@@ -134,6 +134,22 @@ may be used to:
 
 See the `configuration`_ section of the pa-dlna documentation.
 
+Device synchronization
+----------------------
+
+With pa-dlna running on PipeWire, list device UDNs and save a reported delay::
+
+  $ pa-dlna --list-devices
+  $ pa-dlna --set-delay uuid:example 2300
+
+Alternatively, ``pa-dlna --calibrate uuid:example`` uses an unmuted default
+microphone and an audible test signal, with confirmation before recording and
+before saving. Stop applications using the sink and set a safe receiver
+volume first. The measurement includes microphone and sound travel latency.
+Both methods save the same per-device setting without changing encoder
+selection. Restart pa-dlna to apply it; ``0`` disables the reported delay.
+See the configuration documentation for requirements and limitations.
+
 .. _pa-dlna: https://gitlab.com/xdegaye/pa-dlna
 .. _asyncio: https://docs.python.org/3/library/asyncio.html
 .. _ctypes: https://docs.python.org/3/library/ctypes.html

@@ -23,6 +23,8 @@ except ImportError:
 
 from . import __version__, MIN_LIBPULSE_VERSION, SYSTEMD_LOG_LEVEL
 from .config import DefaultConfig, UserConfig
+from .delays import load_delays
+from .device_cli import run_command
 from .pulseaudio import APPS_TITLE, APPS_HEADER
 
 logger = logging.getLogger('init')
@@ -235,6 +237,16 @@ def parse_args(doc, pa_dlna=True, argv=sys.argv[1:]):
                             ' console (default: info)')
         parser.add_argument('--systemd', action='store_true',
                             help='run as a systemd service unit')
+        commands = parser.add_mutually_exclusive_group()
+        commands.add_argument('--list-devices', action='store_true',
+                              default=argparse.SUPPRESS,
+                              help='list available device sinks and their UDNs')
+        commands.add_argument('--set-delay', nargs=2, metavar=('UDN', 'MSEC'),
+                              default=argparse.SUPPRESS,
+                              help='save a device delay in milliseconds')
+        commands.add_argument('--calibrate', metavar='UDN',
+                              default=argparse.SUPPRESS,
+                              help='measure and save a device delay with a microphone')
     parser.add_argument('--logfile', '-f', metavar='PATH',
                         help='add a file logging handler set at '
                         "'debug' log level whose path name is PATH")
@@ -258,6 +270,12 @@ def parse_args(doc, pa_dlna=True, argv=sys.argv[1:]):
 
     dump_default = options.get('dump_default')
     dump_internal = options.get('dump_internal')
+    command = (options.get('list_devices') or 'set_delay' in options or
+               'calibrate' in options)
+    if command and (dump_default or dump_internal):
+        parser.error('Device commands cannot be combined with configuration dumps')
+    if command:
+        return options, None
     if dump_default and dump_internal:
         parser.error(f"Cannot set both '--dump-default' and "
                      f"'--dump-internal' arguments simultaneously")
@@ -318,6 +336,9 @@ def padlna_main(clazz, doc, argv=sys.argv):
 
     # Parse the arguments.
     options, logfile_hdler = parse_args(doc, pa_dlna, argv[1:])
+    if (options.get('list_devices') or 'set_delay' in options or
+            'calibrate' in options):
+        sys.exit(run_command(options))
 
     systemd = options.get('systemd')
     if systemd and systemd_module is None:
@@ -340,6 +361,7 @@ def padlna_main(clazz, doc, argv=sys.argv):
             if options['dump_internal']:
                 config.print_internal_config()
                 sys.exit(0)
+            config.reported_delays = load_delays()
         except Exception as e:
             logger.error(f'{e!r}')
             sys.exit(1)

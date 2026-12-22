@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import shutil
+import struct
 import time
 from pathlib import Path
 
@@ -395,6 +396,9 @@ class Pulse:
         config = getattr(self.av_control_point, 'config', None)
         encoder = config.udns.get(upnp_device.UDN) if config else None
         latency = getattr(encoder, 'reported_latency_msec', 0)
+        if config:
+            latency = getattr(config, 'reported_delays', {}).get(
+                upnp_device.UDN, latency)
         if latency:
             return await self.register_pipewire(renderer, module_name, latency)
 
@@ -499,7 +503,10 @@ class Pulse:
         if not matching:
             return False
         params = matching[0]['info'].get('params', {})
-        if not any(item.get('ns') == latency * 1000000 for item in
+        latency_ns = latency * 1000000
+        # PipeWire may round JSON property numbers to single precision.
+        rounded_ns = int(struct.unpack('=f', struct.pack('=f', latency_ns))[0])
+        if not any(item.get('ns') in (latency_ns, rounded_ns) for item in
                    params.get('ProcessLatency', [])):
             return False
         client_id = matching[0]['info']['props'].get('client.id')

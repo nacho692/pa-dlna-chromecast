@@ -184,11 +184,55 @@ used in the :ref:`streaming` section):
 
     The default is ``0``, which retains the normal sink. Positive values
     require ``pw-loopback``, ``pw-dump`` and ``pactl`` and create a virtual
-    sink and capture source for that device. The setting does not measure or
-    calibrate the delay, and applications must honor reported latency for video
-    synchronization. Receiver buffering may change with device settings,
-    codec or network conditions. This is not supported on standalone
-    PulseAudio. Restart pa-dlna to apply changes.
+    sink and capture source for that device. Applications must honor reported
+    latency for video synchronization. Receiver buffering may change with
+    device settings, codec or network conditions. This is not supported on
+    standalone PulseAudio. Restart pa-dlna to apply changes.
+
+    The device commands below provide an alternative to this encoder-specific
+    setting. A saved device delay takes precedence over
+    ``reported_latency_msec``, including when the saved delay is ``0``.
+
+Device delay commands
+---------------------
+
+With the server running, list candidate device sinks and their full UDNs::
+
+    pa-dlna --list-devices
+
+The list is based on sink names and can include unrelated sinks with matching
+names. Device sinks must have been discovered and remain available. To save a
+delay manually, including for a currently offline device::
+
+    pa-dlna --set-delay uuid:example 2300
+
+An integer value of ``0`` disables the reported delay for that device. The
+saved values are stored separately from encoder configuration, in
+``$XDG_STATE_HOME/pa-dlna/reported-delays.json`` or, when ``XDG_STATE_HOME``
+is unset, ``~/.local/state/pa-dlna/reported-delays.json``. They do not select
+an encoder. Restart pa-dlna for changes to take effect; the commands do not
+restart it or change the live audio graph.
+
+On PipeWire, a microphone can be used to estimate the delay::
+
+    pa-dlna --calibrate uuid:example
+
+This requires ``pactl``, ``pw-record``, ``pw-play``, ``pw-link`` and
+``pw-dump``. Select an unmuted default microphone, stop applications using
+the target sink, place the microphone near the listening position, and use a
+quiet room. The command asks before playing a test signal and recording the
+microphone, then asks again before saving. Recording is local, held in memory
+only, and the command does not unmute the microphone. The signal is generated
+at a low digital level, but can still be loud if the receiver volume is high;
+set the receiver to a safe volume first.
+
+Calibration measures delays up to 10 seconds with 10 ms resolution and
+includes microphone/input latency and sound travel time. Its coded tone and
+frequency-specific matching help distinguish the signal from background noise.
+It rejects weak,
+clipped, unstable or ambiguous measurements rather than replacing an existing
+setting. It is an estimate, not a guarantee of synchronization, and may need
+to be repeated after changing the encoder, receiver settings or network.
 
 Common options
 --------------

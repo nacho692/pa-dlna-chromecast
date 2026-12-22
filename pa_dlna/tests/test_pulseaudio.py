@@ -100,6 +100,40 @@ class Pulseaudio(IsolatedAsyncioTestCase):
         process.terminate.assert_called_once()
         process.wait.assert_awaited()
 
+    async def test_saved_device_delay_overrides_encoder_setting(self):
+        renderer = self.new_renderer('mp3', [])
+        renderer.upnp_device.UDN = 'uuid:sync'
+        self.control_point.config = SimpleNamespace(
+            udns={'uuid:sync': SimpleNamespace(reported_latency_msec=2300)},
+            reported_delays={'uuid:sync': 2500})
+        self.pulse.lib_pulse = SimpleNamespace()
+        with mock.patch.object(self.pulse, 'register_pipewire',
+                               new_callable=mock.AsyncMock) as register:
+            await self.pulse.register(renderer)
+        self.assertEqual(register.await_args.args[2], 2500)
+
+        self.control_point.config.udns = {}
+        with mock.patch.object(self.pulse, 'register_pipewire',
+                               new_callable=mock.AsyncMock) as register:
+            await self.pulse.register(renderer)
+        self.assertEqual(register.await_args.args[2], 2500)
+
+    async def test_saved_zero_disables_encoder_delay(self):
+        renderer = self.new_renderer('mp3', [])
+        renderer.upnp_device.UDN = 'uuid:sync'
+        self.control_point.config = SimpleNamespace(
+            udns={'uuid:sync': SimpleNamespace(reported_latency_msec=2300)},
+            reported_delays={'uuid:sync': 0})
+        load_module = mock.AsyncMock(return_value=PA_INVALID_INDEX)
+        self.pulse.lib_pulse = SimpleNamespace(
+            pa_context_load_module=load_module)
+        with mock.patch.object(self.pulse, 'register_pipewire',
+                               new_callable=mock.AsyncMock) as register, \
+                self.assertLogs('pulse', level='ERROR'):
+            self.assertIsNone(await self.pulse.register(renderer))
+        register.assert_not_awaited()
+        load_module.assert_awaited_once()
+
     async def test_reported_latency_cleanup_on_verification_error(self):
         renderer = self.new_renderer('mp3', [])
         self.pulse.lib_pulse = SimpleNamespace(
@@ -120,6 +154,32 @@ class Pulseaudio(IsolatedAsyncioTestCase):
             await self.pulse.register_pipewire(renderer, 'sync', 2300)
         process.terminate.assert_called_once()
         process.wait.assert_awaited()
+
+    async def test_pipewire_latency_rounding_during_verification(self):
+        source_name = 'pa-dlna-source-uuid:sync'
+        for actual, expected in ((2210000000, True), (2209999872, True),
+                                 (2209000000, False)):
+            nodes = [
+                {'type': 'PipeWire:Interface:Node', 'info': {
+                    'props': {'object.serial': 42, 'client.id': 9},
+                    'params': {'ProcessLatency': [{'ns': actual}]}}},
+                {'type': 'PipeWire:Interface:Node', 'info': {
+                    'props': {'object.serial': 43, 'client.id': 9,
+                              'node.name': source_name}}},
+            ]
+            dump = mock.MagicMock(returncode=0)
+            dump.communicate = mock.AsyncMock(
+                return_value=(json.dumps(nodes).encode(), b''))
+            sources = mock.MagicMock(returncode=0)
+            sources.communicate = mock.AsyncMock(return_value=(
+                json.dumps([{'name': source_name, 'index': 43}]).encode(), b''))
+            with self.subTest(actual=actual), \
+                    mock.patch.object(pulseaudio.asyncio, 'create_subprocess_exec',
+                                      new_callable=mock.AsyncMock,
+                                      side_effect=[dump, sources]):
+                result = await self.pulse.verify_pipewire_sink(
+                    SimpleNamespace(index=42), source_name, 2210)
+            self.assertEqual(result, expected)
 
     async def test_reported_latency_process_failure_disables_device(self):
         renderer = SimpleNamespace(disable_root_device=mock.AsyncMock())
