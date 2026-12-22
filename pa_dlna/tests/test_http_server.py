@@ -13,7 +13,7 @@ from . import requires_resources, find_in_logs, search_in_logs
 from .streams import (BLKSIZE, run_curl, new_renderer, play_track, Renderer,
                       ControlPoint)
 from ..encoders import FFMpegEncoder, L16Encoder
-from ..http_server import HTTPServer, Track, HTTPRequestHandler
+from ..http_server import HTTPServer, StreamProcesses, Track, HTTPRequestHandler
 
 async def start_http_server(allow_from=True):
     renderer = await new_renderer('audio/mp3')
@@ -122,6 +122,41 @@ class Http_Server(IsolatedAsyncioTestCase):
 
         self.assertEqual(returncode, 0)
         self.assertEqual(length, sum(transactions[1:]))
+
+    async def test_parec_capture_latency(self):
+        for latency in (0, 50):
+            with self.subTest(latency=latency):
+                renderer = await new_renderer('audio/l16;rate=44100;channels=2')
+                renderer.encoder.parec_latency_msec = latency
+                processes = StreamProcesses(renderer.stream_sessions)
+                proc = mock.MagicMock()
+                proc.wait = mock.AsyncMock(return_value=0)
+                proc.stderr.readline = mock.AsyncMock(return_value=b'')
+                with mock.patch('asyncio.create_subprocess_exec',
+                                new_callable=mock.AsyncMock,
+                                return_value=proc) as start:
+                    await processes.run_parec(renderer.encoder, ['parec'])
+                    await asyncio.sleep(0)
+
+                args = start.await_args.args
+                if latency:
+                    self.assertIn('--latency-msec=50', args)
+                else:
+                    self.assertFalse(any(arg.startswith('--latency-msec=')
+                                         for arg in args))
+
+    async def test_parec_uses_explicit_capture_source(self):
+        renderer = await new_renderer('audio/l16;rate=44100;channels=2')
+        renderer.nullsink.capture_source_name = 'sync-source'
+        processes = StreamProcesses(renderer.stream_sessions)
+        proc = mock.MagicMock()
+        proc.wait = mock.AsyncMock(return_value=0)
+        proc.stderr.readline = mock.AsyncMock(return_value=b'')
+        with mock.patch('asyncio.create_subprocess_exec',
+                        new_callable=mock.AsyncMock, return_value=proc) as start:
+            await processes.run_parec(renderer.encoder, ['parec'])
+            await asyncio.sleep(0)
+        self.assertIn('--device=sync-source', start.await_args.args)
 
     async def test_close_session(self):
         with self.assertLogs(level=logging.DEBUG) as m_logs:

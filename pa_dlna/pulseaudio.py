@@ -1,6 +1,7 @@
 """The pulseaudio interface."""
 
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -295,9 +296,13 @@ class NullSink:
     A NullSink is instantiated upon registering a Renderer instance.
     """
 
-    def __init__(self, sink):
+    def __init__(self, sink, capture_source_name=None, process=None):
         self.sink = sink        # libpulse Sink instance
         self.sink_input = None  # libpulse SinkInput instance
+        self.capture_source_name = capture_source_name
+        self.process = process
+        self.process_task = None
+        self.closing = False
 
 class SinkInputEvent:
     def __init__(self, sink_input, event):
@@ -387,6 +392,12 @@ class Pulse:
         module_name = f'{renderer.getattr("modelName")}-{upnp_device.UDN}'
         _description = renderer.description.replace(' ', r'\ ')
 
+        config = getattr(self.av_control_point, 'config', None)
+        encoder = config.udns.get(upnp_device.UDN) if config else None
+        latency = getattr(encoder, 'reported_latency_msec', 0)
+        if latency:
+            return await self.register_pipewire(renderer, module_name, latency)
+
         module_index = await self.lib_pulse.pa_context_load_module(
                 'module-null-sink',
                 f'sink_name="{module_name}" '
@@ -406,7 +417,157 @@ class Pulse:
 
         return NullSink(sink)
 
+    async def register_pipewire(self, renderer, name, latency):
+        """Create a virtual sink and capture source with reported latency."""
+        source_name = f'pa-dlna-source-{renderer.upnp_device.UDN}'
+        if any(sink.name == name for sink in
+               await self.lib_pulse.pa_context_get_sink_info_list()):
+            logger.error(f'Cannot create {name}: sink already exists')
+            return None
+
+        capture = {
+            'node.name': name,
+            'node.description': renderer.description,
+            'media.class': 'Audio/Sink',
+            'audio.position': ['FL', 'FR'],
+            'node.param.ProcessLatency': {'ns': latency * 1000000},
+        }
+        playback = {
+            'node.name': source_name,
+            'node.description': f'{renderer.description} capture',
+            'media.class': 'Audio/Source',
+            'audio.position': ['FL', 'FR'],
+        }
+        try:
+            process = await asyncio.create_subprocess_exec(
+                'pw-loopback', '-i', json.dumps(capture),
+                '-o', json.dumps(playback),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            logger.error(f'Cannot start PipeWire sync sink {name}: {e}')
+            return None
+
+        registered = False
+        try:
+            for _ in range(80):
+                if process.returncode is not None:
+                    break
+                sinks = await self.lib_pulse.pa_context_get_sink_info_list()
+                sink = next((s for s in sinks if s.name == name), None)
+                if sink is not None and await self.verify_pipewire_sink(
+                        sink, source_name, latency):
+                    nullsink = NullSink(sink, source_name, process)
+                    nullsink.process_task = asyncio.create_task(
+                        self.watch_pipewire(renderer, nullsink))
+                    registered = True
+                    logger.info(f'Created PipeWire sync sink {name}:'
+                                f' {latency} ms reported latency')
+                    return nullsink
+                await asyncio.sleep(0.1)
+            logger.error(f'PipeWire sync sink {name} did not become ready')
+        finally:
+            if not registered:
+                await self.stop_pipewire(process)
+                error = await process.stderr.read()
+                if error:
+                    logger.error(f'PipeWire sync sink {name}:'
+                                 f' {error.decode(errors="replace").strip()}')
+        return None
+
+    async def verify_pipewire_sink(self, sink, source_name, latency):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                'pw-dump', stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+            output, error = await asyncio.wait_for(proc.communicate(), 5)
+        except OSError as e:
+            raise RuntimeError(f'Cannot inspect PipeWire sink: {e}') from e
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError('Timed out inspecting PipeWire sink')
+        if proc.returncode:
+            raise RuntimeError(f'Cannot inspect PipeWire sink:'
+                               f' {error.decode(errors="replace").strip()}')
+        nodes = json.loads(output)
+        matching = [node for node in nodes
+                    if node.get('type') == 'PipeWire:Interface:Node' and
+                    node.get('info', {}).get('props', {}).get('object.serial')
+                    == sink.index]
+        if not matching:
+            return False
+        params = matching[0]['info'].get('params', {})
+        if not any(item.get('ns') == latency * 1000000 for item in
+                   params.get('ProcessLatency', [])):
+            return False
+        client_id = matching[0]['info']['props'].get('client.id')
+        source_serials = {
+            node['info']['props'].get('object.serial') for node in nodes
+            if node.get('type') == 'PipeWire:Interface:Node' and
+            node.get('info', {}).get('props', {}).get('node.name') == source_name
+            and node['info']['props'].get('client.id') == client_id
+        }
+        if not source_serials:
+            return False
+
+        try:
+            sources = await asyncio.create_subprocess_exec(
+                'pactl', '-f', 'json', 'list', 'sources',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            raise RuntimeError(f'Cannot inspect PulseAudio sources: {e}') from e
+        try:
+            output, error = await asyncio.wait_for(sources.communicate(), 5)
+        except asyncio.TimeoutError:
+            sources.kill()
+            await sources.wait()
+            raise RuntimeError('Timed out inspecting PulseAudio sources')
+        if sources.returncode:
+            raise RuntimeError(f'Cannot inspect PulseAudio sources:'
+                               f' {error.decode(errors="replace").strip()}')
+        return any(source.get('name') == source_name and
+                   source.get('index') in source_serials
+                   for source in json.loads(output))
+
+    async def watch_pipewire(self, renderer, nullsink):
+        process = nullsink.process
+        while True:
+            line = await process.stderr.readline()
+            if not line:
+                break
+            logger.warning(f'PipeWire sync sink {nullsink.sink.name}:'
+                           f' {line.decode(errors="replace").strip()}')
+        result = await process.wait()
+        if not nullsink.closing:
+            logger.error(f'PipeWire sync sink {nullsink.sink.name} exited:'
+                         f' {result}')
+            await renderer.disable_root_device()
+
+    @staticmethod
+    async def stop_pipewire(process):
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
     async def unregister(self, nullsink):
+        if nullsink.process is not None:
+            nullsink.closing = True
+            await self.stop_pipewire(nullsink.process)
+            if nullsink.process_task != asyncio.current_task():
+                await nullsink.process_task
+            return
         if self.lib_pulse is None:
             return
         logger.info(f'Unload null-sink module {nullsink.sink.name}')

@@ -127,7 +127,7 @@ class DefaultConfig:
                         if new_val < 0:
                             raise ParsingError(
                                 f'{section}.{option}: {new_val} is negative')
-                    except ValueError as e:
+                    except (TypeError, ValueError) as e:
                         raise ParsingError(f'{section}.{option}: {e}')
         try:
             return self.parser.getboolean(section, option)
@@ -217,6 +217,14 @@ class UserConfig(DefaultConfig):
 
         unsorted_encoders = {}
         defaults = self.parser.defaults()
+        try:
+            default_reported_latency = int(defaults.get(
+                'reported_latency_msec', '0'))
+        except (TypeError, ValueError) as e:
+            raise ParsingError(f'DEFAULT.reported_latency_msec: {e}') from e
+        if default_reported_latency != 0:
+            raise ParsingError('reported_latency_msec must be configured'
+                               ' in an encoder.UDN section')
         selection = [s for s in
                      (x.strip() for x in defaults['selection'].split(',')) if
                      s]
@@ -239,6 +247,9 @@ class UserConfig(DefaultConfig):
             if udn:
                 set_args_in_parser(encoder, section, self.parser)
             self.override_options(encoder, section, defaults)
+            if not udn and getattr(encoder, 'reported_latency_msec', 0):
+                raise ParsingError(f'{section}.reported_latency_msec must be'
+                                   ' configured in an encoder.UDN section')
 
             if udn == '':
                 unsorted_encoders[encoder_name] = encoder

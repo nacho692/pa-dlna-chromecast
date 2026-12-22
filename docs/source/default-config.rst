@@ -41,6 +41,8 @@ As printed by the command ``pa-dlna --dump-default``.
  sample_format = s16le
  rate = 44100
  channels = 2
+ parec_latency_msec = 0
+ reported_latency_msec = 0
  track_metadata = yes
  soap_minimum_interval = 5
  args = None

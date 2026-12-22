@@ -168,6 +168,28 @@ used in the :ref:`streaming` section):
   *channels*
     The number of audio channels (default: 2).
 
+  *parec_latency_msec*
+    Request this capture latency in milliseconds from ``parec``. The default,
+    ``0``, leaves the audio server's default unchanged. A lower value such as
+    ``50`` may reduce latency, but can cause interruptions on some systems.
+    This does not control buffering by the DLNA device.
+
+  *reported_latency_msec*
+    Experimental, PipeWire-only video synchronization. Set this in an
+    ``[EncoderName.UDN]`` section to report the measured downstream delay to
+    audio applications, for example::
+
+        [L16Encoder.uuid:example]
+        reported_latency_msec = 2300
+
+    The default is ``0``, which retains the normal sink. Positive values
+    require ``pw-loopback``, ``pw-dump`` and ``pactl`` and create a virtual
+    sink and capture source for that device. The setting does not measure or
+    calibrate the delay, and applications must honor reported latency for video
+    synchronization. Receiver buffering may change with device settings,
+    codec or network conditions. This is not supported on standalone
+    PulseAudio. Restart pa-dlna to apply changes.
+
 Common options
 --------------
 

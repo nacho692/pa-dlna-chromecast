@@ -5,6 +5,8 @@ import asyncio
 import contextlib
 import tempfile
 import logging
+import json
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, mock
 
 # Load the tests in the order they are declared.
@@ -65,6 +67,70 @@ class Pulseaudio(IsolatedAsyncioTestCase):
             await self.pulse.run()
 
         self.assertTrue(find_in_logs(m_logs.output, 'pulse', 'Close pulse'))
+
+    async def test_reported_latency_sink_lifecycle(self):
+        renderer = self.new_renderer('mp3', [])
+        renderer.upnp_device.UDN = 'uuid:sync'
+        renderer.description = 'sync device'
+        self.control_point.config = SimpleNamespace(udns={
+            'uuid:sync': SimpleNamespace(reported_latency_msec=2300)})
+        expected_name = f'{renderer.getattr("modelName")}-uuid:sync'
+        sink = SimpleNamespace(name=expected_name, index=123)
+        self.pulse.lib_pulse = SimpleNamespace(
+            pa_context_get_sink_info_list=mock.AsyncMock(
+                side_effect=[[], [sink]]))
+        process = mock.MagicMock()
+        process.returncode = None
+        process.stderr.readline = mock.AsyncMock(return_value=b'')
+        process.wait = mock.AsyncMock(return_value=0)
+        process.terminate.side_effect = lambda: setattr(process, 'returncode', 0)
+        with mock.patch.object(pulseaudio.asyncio, 'create_subprocess_exec',
+                               new_callable=mock.AsyncMock,
+                               return_value=process) as start,\
+                mock.patch.object(self.pulse, 'verify_pipewire_sink',
+                                  new_callable=mock.AsyncMock,
+                                  return_value=True):
+            nullsink = await self.pulse.register(renderer)
+            self.assertEqual(nullsink.capture_source_name,
+                             'pa-dlna-source-uuid:sync')
+            capture = json.loads(start.await_args.args[2])
+            self.assertEqual(capture['node.param.ProcessLatency']['ns'],
+                             2300000000)
+            await self.pulse.unregister(nullsink)
+        process.terminate.assert_called_once()
+        process.wait.assert_awaited()
+
+    async def test_reported_latency_cleanup_on_verification_error(self):
+        renderer = self.new_renderer('mp3', [])
+        self.pulse.lib_pulse = SimpleNamespace(
+            pa_context_get_sink_info_list=mock.AsyncMock(
+                side_effect=[[], [SimpleNamespace(name='sync')]]))
+        process = mock.MagicMock()
+        process.returncode = None
+        process.stderr.read = mock.AsyncMock(return_value=b'')
+        process.wait = mock.AsyncMock(return_value=0)
+        process.terminate.side_effect = lambda: setattr(process, 'returncode', 0)
+        with mock.patch.object(pulseaudio.asyncio, 'create_subprocess_exec',
+                               new_callable=mock.AsyncMock,
+                               return_value=process),\
+                mock.patch.object(self.pulse, 'verify_pipewire_sink',
+                                  new_callable=mock.AsyncMock,
+                                  side_effect=RuntimeError('verification failed')),\
+                self.assertRaisesRegex(RuntimeError, 'verification failed'):
+            await self.pulse.register_pipewire(renderer, 'sync', 2300)
+        process.terminate.assert_called_once()
+        process.wait.assert_awaited()
+
+    async def test_reported_latency_process_failure_disables_device(self):
+        renderer = SimpleNamespace(disable_root_device=mock.AsyncMock())
+        process = SimpleNamespace(
+            stderr=SimpleNamespace(readline=mock.AsyncMock(return_value=b'')),
+            wait=mock.AsyncMock(return_value=1))
+        nullsink = SimpleNamespace(process=process, closing=False,
+                                   sink=SimpleNamespace(name='sync'))
+        with self.assertLogs('pulse', level='ERROR'):
+            await self.pulse.watch_pipewire(renderer, nullsink)
+        renderer.disable_root_device.assert_awaited_once()
 
     async def test_dispatch_event(self):
         results = []

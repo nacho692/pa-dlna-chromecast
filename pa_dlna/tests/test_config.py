@@ -224,6 +224,58 @@ class UserConfigTests(BaseTestCase):
 
         self.assertEqual(cfg.udns['uuid:9ab0c000'].sample_format, 's16be')
 
+    def test_device_capture_latency(self):
+        pa_dlna_conf = """
+        [L16Encoder.uuid:9ab0c000]
+          parec_latency_msec = 50
+        """
+
+        with mock.patch('builtins.open', mock.mock_open(
+                    read_data=pa_dlna_conf)):
+            cfg = UserConfig()
+
+        self.assertEqual(cfg.udns['uuid:9ab0c000'].parec_latency_msec, 50)
+        self.assertEqual(cfg.encoders['L16Encoder'].parec_latency_msec, 0)
+
+    def test_negative_capture_latency(self):
+        pa_dlna_conf = """
+        [L16Encoder.uuid:9ab0c000]
+          parec_latency_msec = -1
+        """
+
+        with mock.patch('builtins.open', mock.mock_open(
+                    read_data=pa_dlna_conf)),\
+                self.assertRaises(ParsingError):
+            UserConfig()
+
+    def test_device_reported_latency(self):
+        pa_dlna_conf = """
+        [L16Encoder.uuid:9ab0c000]
+          reported_latency_msec = 2300
+        """
+        with mock.patch('builtins.open', mock.mock_open(
+                    read_data=pa_dlna_conf)):
+            cfg = UserConfig()
+        self.assertEqual(cfg.udns['uuid:9ab0c000'].reported_latency_msec, 2300)
+        self.assertEqual(cfg.encoders['L16Encoder'].reported_latency_msec, 0)
+
+    def test_invalid_reported_latency(self):
+        for section, value in (('L16Encoder.uuid:test', '-1'),
+                               ('L16Encoder', '2300'),
+                               ('DEFAULT', '2300'),
+                               ('DEFAULT', 'invalid')):
+            with self.subTest(section=section, value=value),\
+                    mock.patch('builtins.open', mock.mock_open(
+                        read_data=f'[{section}]\nreported_latency_msec={value}')),\
+                    self.assertRaises(ParsingError):
+                UserConfig()
+
+    def test_missing_reported_latency_value(self):
+        with mock.patch('builtins.open', mock.mock_open(
+                    read_data='[L16Encoder.uuid:test]\nreported_latency_msec')),\
+                self.assertRaises(ParsingError):
+            UserConfig()
+
     def test_not_available(self):
         class UnAvailableEncoder(StandAloneEncoder):
             def __init__(self):

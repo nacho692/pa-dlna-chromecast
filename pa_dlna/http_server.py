@@ -278,11 +278,14 @@ class StreamProcesses:
 
         if self.no_encoder:
             stdout = asyncio.subprocess.PIPE
-        monitor = renderer.nullsink.sink.monitor_source_name
+        monitor = (getattr(renderer.nullsink, 'capture_source_name', None) or
+                   renderer.nullsink.sink.monitor_source_name)
         parec_cmd.extend([f'--device={monitor}',
                           f'--format={encoder.sample_format}',
                           f'--rate={encoder.rate}',
                           f'--channels={encoder.channels}'])
+        if encoder.parec_latency_msec:
+            parec_cmd.append(f'--latency-msec={encoder.parec_latency_msec}')
         logger.info(f"{renderer.name}: {' '.join(parec_cmd)}")
 
         exit_status = 0

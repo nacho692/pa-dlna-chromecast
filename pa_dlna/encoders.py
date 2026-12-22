@@ -95,6 +95,8 @@ class Encoder:
         self.sample_format = 's16le'
         self.rate = 44100
         self.channels = 2
+        self.parec_latency_msec = 0
+        self.reported_latency_msec = 0
         self.track_metadata = True
         self.soap_minimum_interval = 5
         self.args = None
